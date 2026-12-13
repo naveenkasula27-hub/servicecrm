@@ -15,9 +15,13 @@ A separate, buildless SaaS prototype for service businesses. It is independent o
 
 ## Run the dashboard locally
 
-For the new persistent local build, run `npm run dev` and open `http://localhost:4173`. The first account is created with `POST /api/setup`; the server saves each workspace's CRM records to `data/servicecrm.json` (which Git ignores). This creates a safe local development path with password hashing, sessions, workspace isolation, and persistent records.
+For the new persistent local build, run `npm install`, then `npm run dev` and open `http://localhost:4173`. Do not open `dist/index.html` directly; it needs the local server for setup, login, and saved data. Add `MONGODB_URI` to `.env.local` to store CRM data in MongoDB. Without it, the server uses `data/servicecrm.json` (which Git ignores). This creates a safe local development path with password hashing, sessions, workspace isolation, and persistent records.
 
 Before commercial launch, replace the local JSON store with a managed database, add password reset/invitation email delivery, rate limiting, durable session storage, backups, monitoring, and a deployed HTTPS origin.
+
+## Deploy on Vercel
+
+This repository includes a Vercel serverless adapter. In the Vercel project settings, add `MONGODB_URI` as an environment variable for Production, Preview, and Development, then deploy. Do not add `.env.local` to Git. The app needs MongoDB in Vercel because its local JSON fallback is not durable in a serverless deployment.
 
 ## Razorpay foundation
 
