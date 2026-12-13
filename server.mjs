@@ -67,16 +67,18 @@ async function data(req,res){const current=await requireSession(req),store=await
 export async function handler(req,res){try{
   await initializeStore();
   const url=new URL(req.url,`http://${req.headers.host}`);
-  if(req.method==='POST'&&url.pathname==='/api/setup')return await setup(req,res);
-  if(req.method==='POST'&&url.pathname==='/api/session')return await login(req,res);
-  if(req.method==='DELETE'&&url.pathname==='/api/session'){const token=cookies(req).servicecrm_session,store=await readStore();store.sessions=(store.sessions||[]).filter(row=>row.tokenHash!==tokenHash(token));await writeStore(store);res.setHeader('Set-Cookie','servicecrm_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');return json(res,200,{ok:true})}
-  if((req.method==='GET'||req.method==='PUT')&&url.pathname==='/api/data')return await data(req,res);
-  if(req.method==='GET'&&url.pathname==='/api/me'){const current=await session(req);return json(res,200,{authenticated:Boolean(current),user:current?{email:current.email,role:current.role}:null})}
-  if(req.method==='POST'&&url.pathname==='/api/payments/razorpay/order')return await createOrder(req,res);
-  if(req.method==='POST'&&url.pathname==='/api/payments/razorpay/webhook')return await webhook(req,res);
-  if(req.method==='GET'&&url.pathname==='/api/payments/razorpay/status')return json(res,200,{configured:configured(),currency:'INR',provider:'Razorpay'});
+  const forwarded=url.searchParams.get('__servicecrm_path');
+  const pathname=forwarded===null?url.pathname:`/${forwarded}`.replace(/^\/+/,'/');
+  if(req.method==='POST'&&pathname==='/api/setup')return await setup(req,res);
+  if(req.method==='POST'&&pathname==='/api/session')return await login(req,res);
+  if(req.method==='DELETE'&&pathname==='/api/session'){const token=cookies(req).servicecrm_session,store=await readStore();store.sessions=(store.sessions||[]).filter(row=>row.tokenHash!==tokenHash(token));await writeStore(store);res.setHeader('Set-Cookie','servicecrm_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');return json(res,200,{ok:true})}
+  if((req.method==='GET'||req.method==='PUT')&&pathname==='/api/data')return await data(req,res);
+  if(req.method==='GET'&&pathname==='/api/me'){const current=await session(req);return json(res,200,{authenticated:Boolean(current),user:current?{email:current.email,role:current.role}:null})}
+  if(req.method==='POST'&&pathname==='/api/payments/razorpay/order')return await createOrder(req,res);
+  if(req.method==='POST'&&pathname==='/api/payments/razorpay/webhook')return await webhook(req,res);
+  if(req.method==='GET'&&pathname==='/api/payments/razorpay/status')return json(res,200,{configured:configured(),currency:'INR',provider:'Razorpay'});
   if(req.method!=='GET')return json(res,405,{error:'Method not allowed.'});
-  const requestPath=url.pathname==='/'?'index.html':url.pathname.slice(1);
+  const requestPath=pathname==='/'?'index.html':pathname.slice(1);
   const file=normalize(join(root,requestPath));
   if(!file.startsWith(root)||!existsSync(file))return json(res,404,{error:'Not found.'});
   res.writeHead(200,{'Content-Type':type[extname(file)]||'application/octet-stream'});createReadStream(file).pipe(res);
