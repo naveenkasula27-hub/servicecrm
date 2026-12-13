@@ -2,7 +2,7 @@ import {createHash,createHmac,randomBytes,randomUUID,timingSafeEqual} from 'node
 import {createReadStream,existsSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {extname,join,normalize} from 'node:path';
-import {newWorkspace,passwordValid} from './lib/local-store.mjs';
+import {newWorkspace,passwordHash,passwordValid,validEmail} from './lib/local-store.mjs';
 import {initializeStore,readStore,storageMode,writeStore} from './lib/store.mjs';
 
 const root=join(process.cwd(),'dist');
@@ -63,6 +63,47 @@ async function webhook(req,res){
 async function setup(req,res){const store=await readStore();if(store.users.length)return json(res,409,{error:'ServiceCRM is already set up. Sign in instead.'});const input=JSON.parse((await raw(req)).toString('utf8')||'{}');const created=newWorkspace(input);store.users.push(created.user);store.workspaces.push(created.workspace);store.records[created.workspaceId]=created.records;await writeStore(store);await setSession(res,created.user);return json(res,201,{workspace:created.workspace,user:{email:created.user.email,role:created.user.role}})}
 async function login(req,res){const input=JSON.parse((await raw(req)).toString('utf8')||'{}');const store=await readStore();const user=store.users.find(row=>row.email===String(input.email||'').trim().toLowerCase());if(!user||!passwordValid(String(input.password||''),user.passwordHash))return json(res,401,{error:'Email or password was not accepted.'});await setSession(res,user);return json(res,200,{email:user.email,role:user.role})}
 async function data(req,res){const current=await requireSession(req),store=await readStore();if(req.method==='GET')return json(res,200,store.records[current.workspaceId]||{});const payload=JSON.parse((await raw(req)).toString('utf8')||'{}');if(!payload.workspace||!Array.isArray(payload.leads)||!Array.isArray(payload.bookings)||!Array.isArray(payload.payments))return json(res,400,{error:'Invalid CRM record payload.'});store.records[current.workspaceId]=payload;await writeStore(store);return json(res,200,{ok:true})}
+const teamRoles=new Set(['admin','sales','designer']);
+async function invite(req,res){
+  const current=await requireSession(req);
+  if(!['owner','admin'].includes(current.role))return json(res,403,{error:'Only owners and admins can invite team members.'});
+  const input=JSON.parse((await raw(req)).toString('utf8')||'{}'),email=String(input.email||'').trim().toLowerCase(),name=String(input.name||'').trim(),role=String(input.role||'').trim().toLowerCase();
+  if(!name||name.length>120||!validEmail(email)||!teamRoles.has(role))return json(res,400,{error:'Enter a name, valid email, and permitted role.'});
+  const store=await readStore();
+  if(store.users.some(user=>user.email===email)|| (store.invitations||[]).some(row=>row.email===email&&new Date(row.expiresAt)>new Date()))return json(res,409,{error:'This email already has access or a pending invitation.'});
+  const token=randomBytes(32).toString('base64url'),expiresAt=new Date(Date.now()+7*86400_000).toISOString();
+  store.invitations=store.invitations||[];
+  store.invitations.push({tokenHash:tokenHash(token),workspaceId:current.workspaceId,email,name,role,expiresAt,createdAt:new Date().toISOString()});
+  const records=store.records[current.workspaceId];
+  records.team=records.team||[];
+  records.team.push({name,email,role:role[0].toUpperCase()+role.slice(1),status:'Invite sent'});
+  records.audits=records.audits||[];
+  records.audits.unshift({text:`Invitation created for ${email}`,at:'Just now'});
+  await writeStore(store);
+  const origin=`${req.headers['x-forwarded-proto']||'http'}://${req.headers['x-forwarded-host']||req.headers.host}`;
+  return json(res,201,{member:records.team.at(-1),inviteUrl:`${origin}/?invite=${token}`,expiresAt});
+}
+async function invitationInfo(req,res,token){
+  const store=await readStore(),invite=(store.invitations||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
+  if(!invite)return json(res,404,{error:'This invitation is invalid or has expired.'});
+  const workspace=store.workspaces.find(row=>row.id===invite.workspaceId);
+  return json(res,200,{name:invite.name,email:invite.email,role:invite.role,workspace:workspace?.name||'ServiceCRM workspace'});
+}
+async function acceptInvitation(req,res,token){
+  const input=JSON.parse((await raw(req)).toString('utf8')||'{}'),password=String(input.password||'');
+  if(password.length<12)return json(res,400,{error:'Use a password with at least 12 characters.'});
+  const store=await readStore(),index=(store.invitations||[]).findIndex(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
+  if(index<0)return json(res,404,{error:'This invitation is invalid or has expired.'});
+  const invite=store.invitations[index];
+  if(store.users.some(user=>user.email===invite.email))return json(res,409,{error:'This email already has workspace access.'});
+  const user={id:randomUUID(),email:invite.email,passwordHash:passwordHash(password),workspaceId:invite.workspaceId,role:invite.role,createdAt:new Date().toISOString()};
+  store.users.push(user);store.invitations.splice(index,1);
+  const records=store.records[user.workspaceId];
+  const member=(records.team||[]).find(row=>row.email===user.email);if(member)member.status='Active';
+  records.audits=(records.audits||[]);records.audits.unshift({text:`${user.email} joined the workspace`,at:'Just now'});
+  await writeStore(store);await setSession(res,user);
+  return json(res,201,{email:user.email,role:user.role});
+}
 
 export async function handler(req,res){try{
   await initializeStore();
@@ -71,9 +112,13 @@ export async function handler(req,res){try{
   const pathname=forwarded===null?url.pathname:`/${forwarded}`.replace(/^\/+/,'/');
   if(req.method==='POST'&&pathname==='/api/setup')return await setup(req,res);
   if(req.method==='POST'&&pathname==='/api/session')return await login(req,res);
+  if(req.method==='POST'&&pathname==='/api/team/invitations')return await invite(req,res);
   if(req.method==='DELETE'&&pathname==='/api/session'){const token=cookies(req).servicecrm_session,store=await readStore();store.sessions=(store.sessions||[]).filter(row=>row.tokenHash!==tokenHash(token));await writeStore(store);res.setHeader('Set-Cookie','servicecrm_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');return json(res,200,{ok:true})}
   if((req.method==='GET'||req.method==='PUT')&&pathname==='/api/data')return await data(req,res);
   if(req.method==='GET'&&pathname==='/api/me'){const current=await session(req);return json(res,200,{authenticated:Boolean(current),user:current?{email:current.email,role:current.role}:null})}
+  const inviteMatch=pathname.match(/^\/api\/invitations\/([A-Za-z0-9_-]+)$/);
+  if(inviteMatch&&req.method==='GET')return await invitationInfo(req,res,inviteMatch[1]);
+  if(inviteMatch&&req.method==='POST')return await acceptInvitation(req,res,inviteMatch[1]);
   if(req.method==='POST'&&pathname==='/api/payments/razorpay/order')return await createOrder(req,res);
   if(req.method==='POST'&&pathname==='/api/payments/razorpay/webhook')return await webhook(req,res);
   if(req.method==='GET'&&pathname==='/api/payments/razorpay/status')return json(res,200,{configured:configured(),currency:'INR',provider:'Razorpay'});
