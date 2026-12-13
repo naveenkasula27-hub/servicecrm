@@ -82,6 +82,8 @@ export async function handler(req,res){try{
   res.writeHead(200,{'Content-Type':type[extname(file)]||'application/octet-stream'});createReadStream(file).pipe(res);
 }catch(error){json(res,error.status||500,{error:error.message||'Server error'})}}
 
+export default handler;
+
 if(!process.env.VERCEL){
   initializeStore()
     .then(()=>createServer(handler).listen(port,()=>console.log(`ServiceCRM (${storageMode()} storage): http://localhost:${port}`)))
