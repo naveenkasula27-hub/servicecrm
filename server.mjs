@@ -104,6 +104,34 @@ async function acceptInvitation(req,res,token){
   await writeStore(store);await setSession(res,user);
   return json(res,201,{email:user.email,role:user.role});
 }
+async function createPortal(req,res){
+  const current=await requireSession(req),input=JSON.parse((await raw(req)).toString('utf8')||'{}'),projectName=String(input.projectName||'').trim(),store=await readStore(),records=store.records[current.workspaceId];
+  const project=(records.projects||[]).find(row=>row.name===projectName);
+  if(!project)return json(res,404,{error:'Choose a project in this workspace.'});
+  const token=randomBytes(32).toString('base64url'),expiresAt=new Date(Date.now()+30*86400_000).toISOString();
+  store.portals=store.portals||[];
+  store.portals.push({tokenHash:tokenHash(token),workspaceId:current.workspaceId,projectName,expiresAt,status:'Awaiting client review',feedback:[],createdAt:new Date().toISOString()});
+  records.audits=records.audits||[];records.audits.unshift({text:`Client portal created for ${projectName}`,at:'Just now'});
+  await writeStore(store);
+  const origin=`${req.headers['x-forwarded-proto']||'http'}://${req.headers['x-forwarded-host']||req.headers.host}`;
+  return json(res,201,{portalUrl:`${origin}/?portal=${token}`,expiresAt});
+}
+async function portalInfo(req,res,token){
+  const store=await readStore(),portal=(store.portals||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
+  if(!portal)return json(res,404,{error:'This client portal is invalid or has expired.'});
+  const records=store.records[portal.workspaceId],workspace=store.workspaces.find(row=>row.id===portal.workspaceId),project=(records.projects||[]).find(row=>row.name===portal.projectName);
+  return json(res,200,{workspace:workspace?.name||'ServiceCRM',project:{name:portal.projectName,phase:project?.phase||'In progress',progress:project?.progress||0},status:portal.status,feedback:portal.feedback||[]});
+}
+async function portalAction(req,res,token){
+  const input=JSON.parse((await raw(req)).toString('utf8')||'{}'),action=String(input.action||''),comment=String(input.comment||'').trim();
+  if(!['approved','changes_requested'].includes(action))return json(res,400,{error:'Choose an approval action.'});
+  if(action==='changes_requested'&&!comment)return json(res,400,{error:'Add a note describing the requested changes.'});
+  const store=await readStore(),portal=(store.portals||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
+  if(!portal)return json(res,404,{error:'This client portal is invalid or has expired.'});
+  portal.status=action==='approved'?'Approved':'Changes requested';portal.feedback=portal.feedback||[];portal.feedback.unshift({action:portal.status,comment,at:new Date().toISOString()});
+  const records=store.records[portal.workspaceId];records.audits=records.audits||[];records.audits.unshift({text:`Client ${action==='approved'?'approved':'requested changes for'} ${portal.projectName}`,at:'Just now'});
+  await writeStore(store);return json(res,200,{ok:true,status:portal.status});
+}
 
 export async function handler(req,res){try{
   await initializeStore();
@@ -113,12 +141,16 @@ export async function handler(req,res){try{
   if(req.method==='POST'&&pathname==='/api/setup')return await setup(req,res);
   if(req.method==='POST'&&pathname==='/api/session')return await login(req,res);
   if(req.method==='POST'&&pathname==='/api/team/invitations')return await invite(req,res);
+  if(req.method==='POST'&&pathname==='/api/portals')return await createPortal(req,res);
   if(req.method==='DELETE'&&pathname==='/api/session'){const token=cookies(req).servicecrm_session,store=await readStore();store.sessions=(store.sessions||[]).filter(row=>row.tokenHash!==tokenHash(token));await writeStore(store);res.setHeader('Set-Cookie','servicecrm_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');return json(res,200,{ok:true})}
   if((req.method==='GET'||req.method==='PUT')&&pathname==='/api/data')return await data(req,res);
   if(req.method==='GET'&&pathname==='/api/me'){const current=await session(req);return json(res,200,{authenticated:Boolean(current),user:current?{email:current.email,role:current.role}:null})}
   const inviteMatch=pathname.match(/^\/api\/invitations\/([A-Za-z0-9_-]+)$/);
   if(inviteMatch&&req.method==='GET')return await invitationInfo(req,res,inviteMatch[1]);
   if(inviteMatch&&req.method==='POST')return await acceptInvitation(req,res,inviteMatch[1]);
+  const portalMatch=pathname.match(/^\/api\/portals\/([A-Za-z0-9_-]+)$/);
+  if(portalMatch&&req.method==='GET')return await portalInfo(req,res,portalMatch[1]);
+  if(portalMatch&&req.method==='POST')return await portalAction(req,res,portalMatch[1]);
   if(req.method==='POST'&&pathname==='/api/payments/razorpay/order')return await createOrder(req,res);
   if(req.method==='POST'&&pathname==='/api/payments/razorpay/webhook')return await webhook(req,res);
   if(req.method==='GET'&&pathname==='/api/payments/razorpay/status')return json(res,200,{configured:configured(),currency:'INR',provider:'Razorpay'});
