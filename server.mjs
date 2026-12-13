@@ -10,7 +10,7 @@ const port=Number(process.env.PORT||4173);
 const type={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8'};
 const required=['RAZORPAY_KEY_ID','RAZORPAY_KEY_SECRET','RAZORPAY_WEBHOOK_SECRET','SERVICECRM_ADMIN_TOKEN'];
 const configured=()=>required.every(key=>Boolean(process.env[key]));
-const raw=req=>new Promise((resolve,reject)=>{const chunks=[];req.on('data',chunk=>{if(chunks.reduce((n,x)=>n+x.length,0)+chunk.length>1_000_000){reject(Object.assign(Error('Request too large'),{status:413}));req.destroy()}else chunks.push(chunk)});req.on('end',()=>resolve(Buffer.concat(chunks)));req.on('error',reject)});
+const raw=(req,maxBytes=1_000_000)=>new Promise((resolve,reject)=>{const chunks=[];let size=0;req.on('data',chunk=>{size+=chunk.length;if(size>maxBytes){reject(Object.assign(Error('Request too large'),{status:413}));req.destroy()}else chunks.push(chunk)});req.on('end',()=>resolve(Buffer.concat(chunks)));req.on('error',reject)});
 const json=(res,status,payload)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(payload))};
 const admin=req=>req.headers.authorization===`Bearer ${process.env.SERVICECRM_ADMIN_TOKEN}`;
 const cookies=req=>Object.fromEntries(String(req.headers.cookie||'').split(';').map(part=>part.trim().split('=').map(decodeURIComponent)).filter(pair=>pair.length===2));
@@ -120,17 +120,36 @@ async function portalInfo(req,res,token){
   const store=await readStore(),portal=(store.portals||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
   if(!portal)return json(res,404,{error:'This client portal is invalid or has expired.'});
   const records=store.records[portal.workspaceId],workspace=store.workspaces.find(row=>row.id===portal.workspaceId),project=(records.projects||[]).find(row=>row.name===portal.projectName);
-  return json(res,200,{workspace:workspace?.name||'ServiceCRM',project:{name:portal.projectName,phase:project?.phase||'In progress',progress:project?.progress||0},status:portal.status,feedback:portal.feedback||[]});
+  const files=(portal.files||[]).map(file=>({id:file.id,name:file.name,type:file.type,size:file.size,uploadedAt:file.uploadedAt}));
+  return json(res,200,{workspace:workspace?.name||'ServiceCRM',project:{name:portal.projectName,phase:project?.phase||'In progress',progress:project?.progress||0},status:portal.status,feedback:portal.feedback||[],files});
 }
 async function portalAction(req,res,token){
   const input=JSON.parse((await raw(req)).toString('utf8')||'{}'),action=String(input.action||''),comment=String(input.comment||'').trim();
-  if(!['approved','changes_requested'].includes(action))return json(res,400,{error:'Choose an approval action.'});
-  if(action==='changes_requested'&&!comment)return json(res,400,{error:'Add a note describing the requested changes.'});
+  if(!['approved','changes_requested','comment'].includes(action))return json(res,400,{error:'Choose an approval action.'});
+  if(['changes_requested','comment'].includes(action)&&!comment)return json(res,400,{error:'Add a message before sending.'});
   const store=await readStore(),portal=(store.portals||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
   if(!portal)return json(res,404,{error:'This client portal is invalid or has expired.'});
-  portal.status=action==='approved'?'Approved':'Changes requested';portal.feedback=portal.feedback||[];portal.feedback.unshift({action:portal.status,comment,at:new Date().toISOString()});
-  const records=store.records[portal.workspaceId];records.audits=records.audits||[];records.audits.unshift({text:`Client ${action==='approved'?'approved':'requested changes for'} ${portal.projectName}`,at:'Just now'});
+  if(action==='approved')portal.status='Approved';if(action==='changes_requested')portal.status='Changes requested';portal.feedback=portal.feedback||[];portal.feedback.unshift({action:action==='comment'?'Comment':portal.status,comment,at:new Date().toISOString()});
+  const auditText=action==='approved'?`Client approved ${portal.projectName}`:action==='comment'?`Client commented on ${portal.projectName}`:`Client requested changes for ${portal.projectName}`;
+  const records=store.records[portal.workspaceId];records.audits=records.audits||[];records.audits.unshift({text:auditText,at:'Just now'});
   await writeStore(store);return json(res,200,{ok:true,status:portal.status});
+}
+async function portalUpload(req,res,token){
+  const input=JSON.parse((await raw(req,3_000_000)).toString('utf8')||'{}'),name=String(input.name||'').trim().replace(/[<>:"/\\|?*\x00-\x1F]/g,'_').slice(0,120),type=String(input.type||'application/octet-stream'),data=String(input.data||'');
+  if(!name||!data||!['application/pdf','image/jpeg','image/png','image/webp','text/plain'].includes(type))return json(res,400,{error:'Upload a PDF, JPG, PNG, WEBP, or text file.'});
+  let bytes;try{bytes=Buffer.from(data,'base64')}catch{return json(res,400,{error:'Invalid file data.'})}
+  if(!bytes.length||bytes.length>2_000_000)return json(res,413,{error:'Files must be 2 MB or smaller.'});
+  const store=await readStore(),portal=(store.portals||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date());
+  if(!portal)return json(res,404,{error:'This client portal is invalid or has expired.'});
+  portal.files=portal.files||[];if(portal.files.length>=5)return json(res,400,{error:'This portal already has 5 files.'});
+  const file={id:randomUUID(),name,type,size:bytes.length,data:bytes.toString('base64'),uploadedAt:new Date().toISOString()};portal.files.push(file);
+  const records=store.records[portal.workspaceId];records.audits=records.audits||[];records.audits.unshift({text:`Client uploaded ${name} for ${portal.projectName}`,at:'Just now'});
+  await writeStore(store);return json(res,201,{file:{id:file.id,name:file.name,type:file.type,size:file.size,uploadedAt:file.uploadedAt}});
+}
+async function portalFile(req,res,token,fileId){
+  const store=await readStore(),portal=(store.portals||[]).find(row=>row.tokenHash===tokenHash(token)&&new Date(row.expiresAt)>new Date()),file=portal?.files?.find(row=>row.id===fileId);
+  if(!file)return json(res,404,{error:'File not found.'});
+  res.writeHead(200,{'Content-Type':file.type,'Content-Length':Buffer.byteLength(file.data,'base64'),'Content-Disposition':`attachment; filename="${file.name.replaceAll('"','')}`,'Cache-Control':'private, no-store'});res.end(Buffer.from(file.data,'base64'));
 }
 
 export async function handler(req,res){try{
@@ -150,6 +169,9 @@ export async function handler(req,res){try{
   if(inviteMatch&&req.method==='POST')return await acceptInvitation(req,res,inviteMatch[1]);
   const portalMatch=pathname.match(/^\/api\/portals\/([A-Za-z0-9_-]+)$/);
   if(portalMatch&&req.method==='GET')return await portalInfo(req,res,portalMatch[1]);
+  const portalFileMatch=pathname.match(/^\/api\/portals\/([A-Za-z0-9_-]+)\/files\/([A-Za-z0-9-]+)$/);
+  if(portalFileMatch&&req.method==='GET')return await portalFile(req,res,portalFileMatch[1],portalFileMatch[2]);
+  if(portalMatch&&req.method==='POST'&&url.searchParams.get('upload')==='1')return await portalUpload(req,res,portalMatch[1]);
   if(portalMatch&&req.method==='POST')return await portalAction(req,res,portalMatch[1]);
   if(req.method==='POST'&&pathname==='/api/payments/razorpay/order')return await createOrder(req,res);
   if(req.method==='POST'&&pathname==='/api/payments/razorpay/webhook')return await webhook(req,res);
