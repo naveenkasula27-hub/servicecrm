@@ -15,7 +15,9 @@ A separate, buildless SaaS prototype for service businesses. It is independent o
 
 ## Run the dashboard locally
 
-Open `dist/index.html` in a browser. The prototype stores its demo data only in browser local storage. It is not yet a production backend: live authentication, email delivery, payment-provider keys, database persistence, and messaging provider approval must be added before commercial launch.
+For the new persistent local build, run `npm run dev` and open `http://localhost:4173`. The first account is created with `POST /api/setup`; the server saves each workspace's CRM records to `data/servicecrm.json` (which Git ignores). This creates a safe local development path with password hashing, sessions, workspace isolation, and persistent records.
+
+Before commercial launch, replace the local JSON store with a managed database, add password reset/invitation email delivery, rate limiting, durable session storage, backups, monitoring, and a deployed HTTPS origin.
 
 ## Razorpay foundation
 
